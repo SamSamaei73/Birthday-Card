@@ -504,6 +504,20 @@ async function save(answer, next) {
     main.querySelector("#name")?.focus();
     return;
   }
+  // A different name on a device that already replied is a different guest:
+  // give them a fresh identity instead of overwriting the earlier reply.
+  const same = (a, b) =>
+    a.trim().toLocaleLowerCase().replace(/\s+/g, " ") ===
+    b.trim().toLocaleLowerCase().replace(/\s+/g, " ");
+  if (!provided && data?.guest?.name && !same(data.guest.name, draft)) {
+    token = mint();
+    put(KEY, token);
+    data = {
+      ...data,
+      guest: null,
+      crew: (data.crew || []).map((g) => ({ ...g, mine: false })),
+    };
+  }
   saving = answer;
   revision++;
   render(false);
@@ -542,7 +556,7 @@ async function load(quiet = false) {
       synced = true;
       venue = data.guest?.venue || "";
       note = data.guest?.note || "";
-      draft ||= data.guest?.name || "";
+      // The name field is never pre-filled: every guest types their own name.
     }
     if (!changed) return;
     if (step === "results") {

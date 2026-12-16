@@ -7,3 +7,4 @@ supabase/.branches/
 .local/
 .DS_Store
 party-post.zip
+!.env.production
