@@ -1881,7 +1881,7 @@ body.guest #foot {
 }
 .results-table.votes th:last-child,
 .results-table.votes td:last-child {
-  width: 5.5em;
+  width: 6.5rem;
   text-align: right;
   font-variant-numeric: tabular-nums;
   font-weight: 900;
