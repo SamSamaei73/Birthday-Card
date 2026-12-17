@@ -34,10 +34,10 @@ const browserLang =
   (navigator.languages || [navigator.language])
     .map((x) => String(x).split("-")[0].toLowerCase())
     .find((x) => Object.hasOwn(languages, x)) || "en";
-// Guests always start on the language chooser, worded in the browser's
-// language; a saved preference only pre-selects the host dashboard.
+// New guests start on the language chooser, worded in the browser's
+// language; the host and returning guests keep their saved language.
 const saved = get("pp-language");
-let lang = isHost && Object.hasOwn(languages, saved) ? saved : browserLang;
+let lang = browserLang;
 export const t = () => copy[lang];
 export const main = document.querySelector("#main");
 const hashToken = new URLSearchParams(location.hash.slice(1)).get("r");
@@ -64,10 +64,14 @@ try {
 const stored = get(KEY);
 let token = provided ?? (valid(stored) ? stored : mint());
 if (!provided && !isHost) put(KEY, token);
+// A browser that already holds a token may have replied before: ask the
+// database before showing anything, then resume or show the results.
+const returning = !isHost && (!!provided || valid(stored));
+if ((isHost || returning) && Object.hasOwn(languages, saved)) lang = saved;
 // Guest flow: one step at a time.
 // lang -> invite -> ask -> name -> (yes) yay -> venue -> results
 //                               -> (no)  sad
-let step = isHost ? null : "lang",
+let step = isHost ? null : returning ? "wait" : "lang",
   justSaved = false,
   sealed = true,
   data = null,
@@ -89,38 +93,6 @@ const later = (fn, ms) => {
 };
 if (!isHost) new Image().src = BASE + "art/portrait-cupcake.webp";
 
-// A reply saved earlier in this browser is named, never silently reused.
-function whoAmI() {
-  const g = data?.guest;
-  if (!g?.name || saving) return "";
-  return (
-    '<p class="whoami">' +
-    esc(t().savedAs) +
-    " <strong>" +
-    esc(g.name) +
-    '</strong></p><button type="button" class="link-button" id="not-me">' +
-    esc(t().notYou) +
-    "</button>"
-  );
-}
-// Forget this device's identity and start a separate response. The saved
-// reply stays in the database untouched.
-function startOver() {
-  token = mint();
-  put(KEY, token);
-  revision++;
-  draft = venue = note = error = "";
-  justSaved = false;
-  if (data)
-    data = {
-      ...data,
-      guest: null,
-      crew: (data.crew || []).map((g) => ({ ...g, mine: false })),
-    };
-  render(false);
-  main.querySelector("#name")?.focus();
-  load(true);
-}
 function card(inner, cls = "") {
   return (
     '<div class="postal"><div class="stripe"></div>' +
@@ -208,6 +180,9 @@ const badLink = () =>
   provided && (!valid(provided) || (data && !data.guest && provided[0] === "p"));
 
 const steps = {
+  wait() {
+    return card(loadState());
+  },
   invite() {
     if (sealed)
       return card(
@@ -257,15 +232,13 @@ const steps = {
                   "</button>",
               )
               .join("") +
-            "</div>" +
-            whoAmI()),
+            "</div>"),
       "ask",
     );
   },
   name() {
     return card(
       heading(t().nameQ) +
-        whoAmI() +
         '<input id="name" maxlength="60" autocomplete="off" autocapitalize="words" spellcheck="false" enterkeyhint="done" aria-label="' +
         esc(t().name) +
         '" aria-describedby="step-msg" value="' +
@@ -455,8 +428,6 @@ function bind() {
   main.querySelectorAll("[data-open]").forEach((b) => (b.onclick = openEnvelope));
   const next = $("[data-next]");
   if (next) next.onclick = () => go("ask");
-  const notMe = $("#not-me");
-  if (notMe) notMe.onclick = startOver;
   const reload = $("#reload");
   if (reload) reload.onclick = () => load();
   const name = $("#name");
@@ -475,7 +446,8 @@ function bind() {
       }),
   );
   const send = $("#send");
-  if (send) send.onclick = () => save(pending, pending === "yes" ? "yay" : "sad");
+  // "No" ends the flow, so it is final at once; "yes" is final after the venue poll.
+  if (send) send.onclick = () => save(pending, pending === "yes" ? "yay" : "sad", pending === "no");
   main.querySelectorAll("[name=venue]").forEach(
     (r) =>
       (r.onclick = () => {
@@ -492,10 +464,10 @@ function bind() {
     keepVisible(noteField);
   }
   const finish = $("#finish");
-  if (finish) finish.onclick = () => save("yes", "results");
+  if (finish) finish.onclick = () => save("yes", "results", true);
 }
 
-async function save(answer, next) {
+async function save(answer, next, final) {
   if (saving) return;
   error = "";
   if (!draft.trim()) {
@@ -529,12 +501,23 @@ async function save(answer, next) {
       p_answer: answer,
       p_venue: yes ? venue || null : null,
       p_note: yes && venue === "other" ? note.trim() || null : null,
+      p_final: final,
     });
     if (!provided) put(KEY, token);
     saving = false;
     justSaved = next === "results";
     go(next);
   } catch {
+    // A reply already finalized (e.g. in another tab) is read-only: show results.
+    try {
+      const fresh = await rpc("invitation", { p_token: token });
+      if (fresh.guest?.final) {
+        data = fresh;
+        saving = false;
+        justSaved = false;
+        return go("results");
+      }
+    } catch {}
     // Success is only shown once the database has the reply.
     saving = false;
     error = "failure";
@@ -558,12 +541,18 @@ async function load(quiet = false) {
       note = data.guest?.note || "";
       // The name field is never pre-filled: every guest types their own name.
     }
+    if (step === "wait") return resume();
     if (!changed) return;
     if (step === "results") {
       const box = main.querySelector("#results");
       if (box) box.innerHTML = resultsHTML(data.crew);
     } else if (!had && (step === "ask" || (step === "invite" && !sealed))) render(false);
   } catch {
+    if (step === "wait") {
+      // Cannot check a previous reply: show the retry prompt.
+      loadFailed = true;
+      return render(false);
+    }
     if (!quiet && version === revision) {
       loadFailed = true;
       if (step === "ask" || step === "invite") render(false);
@@ -571,6 +560,21 @@ async function load(quiet = false) {
   } finally {
     busyLoad = false;
   }
+}
+// Returning guest: a completed reply only sees the live results; an
+// unfinished "yes" continues at the venue poll with the same record.
+function resume() {
+  const g = data?.guest;
+  step = "lang";
+  if (g?.final) step = "results";
+  else if (g?.answer === "yes") {
+    draft = g.name;
+    pending = "yes";
+    step = "venue";
+  } else if (g?.answer === "no") step = "sad";
+  justSaved = false;
+  shell();
+  render(false);
 }
 export function privateLink(token) {
   return location.origin + BASE + "#r=" + encodeURIComponent(token);
